@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.venv/
+.agent/runtime/
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+.env
+.env.*
+private/
+artifacts/private/
