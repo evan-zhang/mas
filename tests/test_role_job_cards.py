@@ -23,6 +23,9 @@ REPORT_KEYS = (*ELEMENT_KEYS, 'effort_passing', 'dispatched', 'actual_model', 'a
 PASSED = '已实际传参'
 RECORD_ONLY = '仅记录（宿主不支持传参）'
 NO_OPTION = '不支持（无该选项）'
+UNSPECIFIABLE = '宿主不支持指定'
+OBSERVED_ONLY = '只记实际值'
+FALSE_DECLARATION = '不得把未指定的值写成已指定'
 UNVERIFIED = '未验证'
 VERIFIED = '已核实实际生效'
 BLOCKED = 'blocked'
@@ -121,19 +124,38 @@ def between(text, start, end):
 
 # 下面三个函数是测试侧对 RT.md 条文的判定写法，用来跑合成样例的正反例；
 # 规则包本身没有运行时代码，它们通过不代表任何宿主会强制执行这些规则。
-def dispatch_gaps(record, host_supports_effort, sent_effort):
-    """缺项判定：sent_effort 是实际调用带出的思考强度，没带为 None。"""
+def dispatch_gaps(record, host_supports_effort, sent_effort, unaccepted=(), specified=None):
+    """缺项判定：sent_effort 是实际调用带出的思考强度，没带为 None。
+
+    unaccepted 是宿主不接受指定的供应商/模型项；specified 是调用实际指定的值，None 表示不核对。
+    """
     gaps = [key for key in ELEMENT_KEYS if not record.get(key)]
+    for key in ('provider', 'model'):
+        value = record.get(key)
+        if value == UNSPECIFIABLE:
+            if key not in unaccepted:
+                gaps.append(f'false_{key}')
+        elif value and (key in unaccepted or (specified is not None and specified.get(key) != value)):
+            gaps.append(f'claimed_{key}')
     effort, passing = record.get('reasoning_effort'), record.get('effort_passing')
     if effort == NO_OPTION:
         if passing != NO_OPTION:
             gaps.append('effort_passing')
+    elif effort == UNSPECIFIABLE:
+        if host_supports_effort:
+            gaps.append('false_reasoning_effort')
+        if passing not in (RECORD_ONLY, NO_OPTION):
+            gaps.append('effort_passing')
     elif passing not in (PASSED, RECORD_ONLY):
         gaps.append('effort_passing')
-    elif host_supports_effort and (passing != PASSED or sent_effort != effort):
-        gaps.append('not_passed')
-    elif not host_supports_effort and passing == PASSED:
-        gaps.append('effort_passing')
+    else:
+        if effort and passing == RECORD_ONLY:
+            # 仅记录的档位单独占着字段，等于这一项没有二选一声明。
+            gaps.append('reasoning_effort')
+        if host_supports_effort and (passing != PASSED or sent_effort != effort):
+            gaps.append('not_passed')
+        elif not host_supports_effort and passing == PASSED:
+            gaps.append('effort_passing')
     return gaps
 
 
@@ -310,6 +332,9 @@ def report_gaps(seat):
 def verification(requested, actual):
     if actual == UNVERIFIED:
         return UNVERIFIED
+    if requested == UNSPECIFIABLE:
+        # 没有派单值可比：只记实际值，既不算已核实生效，也不算不符。
+        return OBSERVED_ONLY
     return VERIFIED if actual == requested else BLOCKED
 
 
@@ -475,12 +500,14 @@ class DispatchVerificationAndReportTests(unittest.TestCase):
 
     def test_synthetic_dispatch_records_have_no_gaps(self):
         records = rt_dispatch_records()
-        self.assertEqual(len(records), 4)
+        self.assertEqual(len(records), 5)
         for record in records:
             with self.subTest(record=record):
-                sent = None if record['reasoning_effort'] == NO_OPTION else record['reasoning_effort']
-                self.assertEqual(dispatch_gaps(record, sent is not None, sent), [])
-        record_only = {**records[0], 'effort_passing': RECORD_ONLY}
+                effort = record['reasoning_effort']
+                sent = None if effort in (NO_OPTION, UNSPECIFIABLE) else effort
+                unaccepted = tuple(key for key in ('provider', 'model') if record[key] == UNSPECIFIABLE)
+                self.assertEqual(dispatch_gaps(record, sent is not None, sent, unaccepted), [])
+        record_only = {**records[0], 'reasoning_effort': UNSPECIFIABLE, 'effort_passing': RECORD_ONLY}
         self.assertEqual(dispatch_gaps(record_only, False, None), [])
 
     def test_negative_dispatch_missing_elements(self):
@@ -760,10 +787,167 @@ class DispatchVerificationAndReportTests(unittest.TestCase):
         ))
 
     def test_version_and_changelog(self):
-        self.assertEqual(read('VERSION').strip(), '0.9.0')
+        self.assertEqual(read('VERSION').strip(), '0.10.0')
         changelog = read('CHANGELOG.md')
-        self.assertEqual(between(changelog, '## Unreleased', '## 0.9.0 (stable)').strip(), '')
+        self.assertEqual(between(changelog, '## Unreleased', '## 0.10.0 (stable)').strip(), '')
+        self.assertIn('2026-12-01', between(changelog, '## 0.10.0 (stable)', '## 0.9.0 (stable)'))
         self.assertIn('2026-11-29', between(changelog, '## 0.9.0 (stable)', '## 0.8.0 (stable)'))
+        self.assertTrue(read('CONSTITUTION.md').startswith('# 通用AI开发宪法 v0.4.0\n'))
+
+
+class DeclareNotSpecifyTests(unittest.TestCase):
+    """三要素必须声明，不必指定。判定器只在测试里，每个反例同时要求条文兜住。"""
+
+    DECLARED = {'provider': UNSPECIFIABLE, 'model': UNSPECIFIABLE,
+                'reasoning_effort': UNSPECIFIABLE, 'effort_passing': RECORD_ONLY}
+    BOTH = ('provider', 'model')
+
+    def clause(self, start, end):
+        return between(read('rules/RT.md'), start, end)
+
+    def assert_phrases(self, text, phrases):
+        for phrase in phrases:
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, text)
+
+    def test_declaring_host_cannot_specify_is_qualified(self):
+        for passing in (RECORD_ONLY, NO_OPTION):
+            with self.subTest(passing=passing):
+                record = {**self.DECLARED, 'effort_passing': passing}
+                self.assertEqual(dispatch_gaps(record, False, None, self.BOTH), [])
+        # 逐项判断：只有思考强度不能指定时，供应商和模型照常指定。
+        mixed = {**self.DECLARED, 'provider': 'provider-a', 'model': 'model-coding'}
+        specified = {'provider': 'provider-a', 'model': 'model-coding'}
+        self.assertEqual(dispatch_gaps(mixed, False, None, specified=specified), [])
+        self.assert_phrases(self.clause('**派单三要素（必写）。**', '**缺项判定。**'), (
+            '必须声明，不必指定', f'该项写「{UNSPECIFIABLE}」', '三项逐项判断', FALSE_DECLARATION,
+            f'思考强度声明「{UNSPECIFIABLE}」时', '不得写「已实际传参」',
+        ))
+        example = next(record for record in rt_dispatch_records() if record['provider'] == UNSPECIFIABLE)
+        self.assertEqual({key: example[key] for key in self.DECLARED}, self.DECLARED)
+
+    def test_negative_unspecified_written_as_specified(self):
+        record = rt_dispatch_records()[0]
+        effort = record['reasoning_effort']
+        specified = {key: record[key] for key in self.BOTH}
+        self.assertEqual(dispatch_gaps(record, True, effort, specified=specified), [])
+        self.assertEqual(dispatch_gaps(record, True, effort, self.BOTH), ['claimed_provider', 'claimed_model'])
+        self.assertEqual(dispatch_gaps(record, True, effort, specified={}),
+                         ['claimed_provider', 'claimed_model'])
+        self.assertEqual(dispatch_gaps(record, False, None), ['effort_passing'])
+        self.assertEqual(dispatch_gaps(record, True, None), ['not_passed'])
+        self.assertEqual(dispatch_gaps({**self.DECLARED, 'effort_passing': PASSED}, False, None, self.BOTH),
+                         ['effort_passing'])
+        self.assert_phrases(self.clause('**缺项判定。**', '- 前台 → 规划缺项'), (
+            '声明与实际不符', '没指定却写成已指定',
+        ))
+
+    def test_negative_declaring_unsupported_when_host_accepts(self):
+        self.assertEqual(
+            dispatch_gaps(self.DECLARED, True, None),
+            ['false_provider', 'false_model', 'false_reasoning_effort'],
+        )
+        self.assert_phrases(self.clause('**派单三要素（必写）。**', '**传参留痕（必写）。**'), (
+            '宿主接受指定的项照常指定，不得用这个声明代替', '支持传参而不传的，算缺项',
+        ))
+        self.assert_phrases(self.clause('**缺项判定。**', '- 前台 → 规划缺项'),
+                            (f'宿主接受指定却写「{UNSPECIFIABLE}」',))
+
+    def test_negative_missing_declaration(self):
+        for key in ELEMENT_KEYS:
+            for broken in ({k: v for k, v in self.DECLARED.items() if k != key}, {**self.DECLARED, key: ''}):
+                with self.subTest(missing=key, record=broken):
+                    self.assertIn(key, dispatch_gaps(broken, False, None, self.BOTH))
+        clause = self.clause('**缺项判定。**', '**派后核实（必做）。**')
+        self.assert_phrases(clause, (
+            '缺项指缺声明', f'既没有指定值、又没有「{UNSPECIFIABLE}」', '三要素缺任一声明',
+            '不因某项没有指定而算缺项', '退回前台补齐', '不得派发', '开发预检阻断项',
+        ))
+
+    def test_negative_expected_level_alone_in_the_field(self):
+        base = rt_dispatch_records()[0]
+        alone = {**base, 'effort_passing': RECORD_ONLY}
+        self.assertEqual(dispatch_gaps(alone, False, None), ['reasoning_effort'])
+        # 旁边带了附加记录也救不回来：字段里仍然没有声明。
+        self.assertEqual(dispatch_gaps({**alone, '沿用默认': 'high'}, False, None), ['reasoning_effort'])
+        self.assertIn('reasoning_effort', dispatch_gaps(alone, True, None))
+        declared = {**alone, 'reasoning_effort': UNSPECIFIABLE, '沿用默认': '未核实', '期望档位': 'high'}
+        self.assertEqual(dispatch_gaps(declared, False, None), [])
+
+        self.assert_phrases(self.clause('**派单三要素（必写）。**', '**传参留痕（必写）。**'), (
+            '字段本身只有二选一声明', '期望或默认档位只可作附加记录', '不得单独占据字段',
+        ))
+        self.assert_phrases(self.clause('**缺项判定。**', '- 前台 → 规划缺项'),
+                            ('期望或默认档位单独占据 `reasoning_effort` 字段',))
+        sample = next(line for line in rt_examples().splitlines() if line.startswith('宿主不支持逐线程传参时'))
+        written = dict(part.split('=', 1) for part in sample.split('`')[1].split('；') if '=' in part)
+        self.assertEqual(written, {'reasoning_effort': UNSPECIFIABLE, 'effort_passing': RECORD_ONLY})
+        self.assertIn('沿用默认：', sample)
+
+    def test_negative_no_document_leaves_a_level_alone_in_the_field(self):
+        alone = re.compile(rf'reasoning_effort=(?!{UNSPECIFIABLE})[^；`\n]+；effort_passing={re.escape(RECORD_ONLY)}')
+        self.assertIsNotNone(alone.search(f'reasoning_effort=high；effort_passing={RECORD_ONLY}'))
+        for path in [*sorted((ROOT / 'rules').rglob('*.md')), ROOT / 'DEPLOYMENT.md']:
+            with self.subTest(path=path.relative_to(ROOT).as_posix()):
+                self.assertIsNone(alone.search(path.read_text(encoding='utf-8')))
+
+    def test_dev_and_qa_checks_follow_the_declaration(self):
+        for role in ('dev', 'qa'):
+            text = read(f'rules/roles/{role}/norms.md')
+            with self.subTest(role=role):
+                self.assert_phrases(text, (
+                    f'指定值或「{UNSPECIFIABLE}」，两者都是合法声明', '缺任一声明', '声明与实际不符',
+                    '期望或默认档位单独占据字段', '不因与声明不同而阻断', '原文为准',
+                ))
+                self.assertNotIn('缺任一项', text)
+
+    def test_every_read_back_block_carries_the_exception(self):
+        # 规范里复述了「不符即阻断」的行，同一行必须带上未指定项的例外。
+        for role in ('planner', 'dev', 'qa'):
+            lines = [line for line in read(f'rules/roles/{role}/norms.md').splitlines()
+                     if '记 `blocked`' in line and ('派单不符' in line or '任务卡不符' in line or '偏离派单' in line)]
+            with self.subTest(role=role):
+                self.assertTrue(lines)
+                for line in lines:
+                    self.assertIn('不因与声明不同而阻断', line)
+
+    def test_unspecified_items_are_never_reported_as_verified(self):
+        self.assertEqual(verification(UNSPECIFIABLE, UNVERIFIED), UNVERIFIED)
+        self.assertEqual(verification(UNSPECIFIABLE, 'model-coding'), OBSERVED_ONLY)
+        self.assert_phrases(self.clause('**派后核实（必做）。**', '**向用户回报三要素（必写）。**'), (
+            f'声明「{UNSPECIFIABLE}」的项没有派单值', '实际值记「未验证」', '不因与该声明不同而算下文的「不符」',
+            '能追溯到本次运行事件', '宪法 C2',
+        ))
+        self.assert_phrases(self.clause('**向用户回报三要素（必写）。**', '身份与授权来自用户'), (
+            f'「已指定」还是「{UNSPECIFIABLE}」', '「已核实实际生效」还是「未验证」', '不写成已指定',
+        ))
+
+    def test_brief_and_receipt_accept_the_declaration(self):
+        section = between(read('rules/RT.md'), '## 简报：前台交给规划的格式', '## 操作顺序')
+        planner = json.loads(between(section, '```json\n', '\n```'))['planner_dispatch']
+        for key in ELEMENT_KEYS:
+            with self.subTest(field=key):
+                self.assertIn(UNSPECIFIABLE, planner[key])
+        item = next(line for line in section.splitlines() if line.startswith('8. '))
+        self.assert_phrases(item, (f'指定值或「{UNSPECIFIABLE}」', '缺声明'))
+        self.assert_phrases(section, ('缺声明或声明与实际不符）时，调研单同样不交、不接',))
+        receipt = between(read('rules/RT.md'), '回执另带 `seats`', '## 显式 RT')
+        self.assert_phrases(receipt, (f'`reasoning_effort` 写指定值或「{UNSPECIFIABLE}」', UNVERIFIED))
+        seat = {**rt_receipt_example()['seats'][0], **self.DECLARED}
+        self.assertEqual(report_gaps(seat), [])
+
+    def test_synced_documents_use_the_declaration(self):
+        front = read('rules/roles/front/norms.md')
+        self.assert_phrases(front, ('必须声明，不必指定', UNSPECIFIABLE, '缺声明的简报不交'))
+        planner = read('rules/roles/planner/norms.md')
+        self.assert_phrases(planner, (
+            '缺任一声明或声明与实际不符退回前台', '缺任一声明或声明与实际不符不得派发',
+            f'指定值或「{UNSPECIFIABLE}」，不缺声明',
+        ))
+        self.assertNotIn('缺任一项退回前台', planner)
+        self.assertNotIn('缺任一项不得派发', planner)
+        self.assertIn(f'宿主不接受指定的项写「{UNSPECIFIABLE}」', read('rules/README.md'))
+        self.assertIn(UNSPECIFIABLE, between(read('DEPLOYMENT.md'), '#### 不支持时的写法', '#### T3 场景派单示例'))
 
 
 class FrontReadsRtSingleSourceTests(unittest.TestCase):
